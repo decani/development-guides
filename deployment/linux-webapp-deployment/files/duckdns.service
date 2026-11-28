@@ -1,0 +1,10 @@
+[Unit]
+Description=Update Duck DNS public IPv4 address
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=duckdns
+Group=duckdns
+ExecStart=/usr/local/bin/duckdns-update

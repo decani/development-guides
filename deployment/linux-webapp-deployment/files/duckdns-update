@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+
+source /etc/duckdns/settings
+
+response=$(
+    printf 'url = "https://www.duckdns.org/update?domains=%s&token=%s&ip="\n' \
+        "$DUCKDNS_DOMAIN" "$DUCKDNS_TOKEN" |
+        curl --config - --ipv4 --silent --show-error --fail \
+            --connect-timeout 10 --max-time 30
+)
+
+if [[ "$response" != "OK" ]]; then
+    echo "Duck DNS rejected the update." >&2
+    exit 1
+fi
+
+echo "Duck DNS update accepted."
