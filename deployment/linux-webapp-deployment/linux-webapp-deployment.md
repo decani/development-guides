@@ -9,6 +9,7 @@ The resulting application:
 - starts automatically using systemd
 - is exposed through nginx
 - has a DNS hostname
+- optionally keeps a changing public IPv4 address up to date using Duck DNS
 - uses HTTPS with a Let's Encrypt certificate managed by Certbot
 - can run alongside other web applications on the same machine
 
@@ -21,6 +22,10 @@ Reusable templates are stored in [`files/`](files/):
 - [`migrateDatabase.sh`](files/migrateDatabase.sh) - pre-migration backup and Liquibase launcher
 - [`webapp.service`](files/webapp.service) - systemd unit
 - [`webapp.conf`](files/webapp.conf) - nginx reverse-proxy configuration
+- [`duckdns.settings`](files/duckdns.settings) - Duck DNS configuration template (no real token)
+- [`duckdns-update`](files/duckdns-update) - public IPv4 address updater
+- [`duckdns.service`](files/duckdns.service) - one-shot updater service
+- [`duckdns.timer`](files/duckdns.timer) - five-minute update schedule
 
 ## Install required software
 
@@ -40,7 +45,9 @@ sudo apt install \
     postgresql \
     nginx \
     certbot \
-    python3-certbot-nginx
+    python3-certbot-nginx \
+    curl \
+    dnsutils
 ```
 
 If the application requires a specific PostgreSQL major version that is not provided by the Ubuntu repositories, configure an appropriate PostgreSQL package repository and install that version instead.
@@ -350,7 +357,7 @@ Choose a hostname for the application, for example:
 <HOSTNAME> = myapp.example.com
 ```
 
-At the DNS provider, create an appropriate record pointing the hostname at the public IP address of the Linux server. For IPv4 this will normally be an `A` record.
+For a static public IPv4 address, create an `A` record pointing the application hostname at that address. For a changing address, use the Duck DNS setup below.
 
 Creating the DNS entry before nginx and Certbot is useful because DNS can propagate while the application deployment progresses.
 
@@ -360,7 +367,135 @@ Verify resolution before requesting the HTTPS certificate:
 getent hosts <HOSTNAME>
 ```
 
-The hostname should resolve to the server's public IP.
+The hostname should resolve to the server's public IP. Publish an IPv6 `AAAA` record only after verifying IPv6 addressing, firewall access and nginx listeners separately.
+
+### Dynamic public IPv4: Duck DNS
+
+Configure this **once per host**, not once per application. One Duck DNS hostname can serve multiple application hostnames sharing the same public IPv4 address, even if the applications run on different machines behind the router.
+
+#### Decision and current configuration
+
+Duck DNS was chosen on 28 November 2026 to recover automatically from ISP public IP changes, while keeping domain registration and DNS hosting at 123-reg. Its free service and simple update API are sufficient for the availability requirements of this hobby project. Dependence on Duck DNS, including possible outages, is accepted. Revisit the choice if availability requirements increase or reliability becomes troublesome.
+
+Current application records at 123-reg:
+
+| Hostname | Type | Target |
+|---|---|---|
+| `ht.chingkerrs.online` | CNAME | `sks-pi4b.duckdns.org.` |
+| `blagger.chingkerrs.online` | CNAME | `sks-pi4b.duckdns.org.` |
+| `clam.chingkerrs.online` | CNAME | `sks-pi4b.duckdns.org.` |
+
+The Pi updates `sks-pi4b.duckdns.org` every five minutes, using Duck DNS's detection of the request's source public IPv4 address. No public IP is hard-coded in the configuration. Five minutes is the interval used in [Duck DNS's installation instructions](https://www.duckdns.org/install.jsp?tab=linux-cron).
+
+DNS resolves the application hostname through its CNAME to the Duck DNS A record and current public IP. Web traffic goes directly to that public IP; Duck DNS does not proxy it. The router and nginx still route requests to the appropriate application. Existing application URLs and certificates remain unchanged.
+
+#### Create the service account
+
+On a new host, create the dedicated user and matching primary group:
+
+```bash
+sudo useradd --system --user-group --no-create-home \
+    --home-dir /nonexistent --shell /usr/sbin/nologin duckdns
+```
+
+If the account already exists, inspect it with `id duckdns` rather than recreating it. The service does not use the personal administrator account or the JVM application account.
+
+#### Install private configuration
+
+Create a hostname at [Duck DNS](https://www.duckdns.org/) and retain its account token securely. For the current deployment, reuse `sks-pi4b`; do not create a new hostname when rebuilding the server.
+
+From the directory containing this guide and its `files/` templates, install the settings template on a new host:
+
+```bash
+sudo install -d -o root -g duckdns -m 750 /etc/duckdns
+sudo install -o root -g duckdns -m 640 \
+    files/duckdns.settings /etc/duckdns/settings
+sudo nano /etc/duckdns/settings
+```
+
+Replace `<DUCKDNS_SUBDOMAIN>` with `sks-pi4b` (without `.duckdns.org`) and `<DUCKDNS_TOKEN>` with the real token. Keep the single quotes. On an existing installation, edit the installed settings rather than overwriting them with the template.
+
+**Never commit the populated settings file or token to git.** Keep a secure copy of the token for server recovery. Enter it in the editor rather than a shell command, so it does not enter shell history.
+
+Root owns the directory and file. The `duckdns` group can traverse the directory and read the settings, but cannot modify them. Other users have no access. Verify readability without displaying the token:
+
+```bash
+sudo -u duckdns test -r /etc/duckdns/settings && echo "Settings readable by duckdns"
+```
+
+#### Install and test the updater
+
+```bash
+sudo install -o root -g root -m 755 \
+    files/duckdns-update /usr/local/bin/duckdns-update
+sudo -u duckdns /usr/local/bin/duckdns-update
+```
+
+Expect `Duck DNS update accepted.` The script contains no secret and is executable by all users, but only root can edit it. The settings file controls access to the token. The script passes its request through curl's standard input, keeping the token out of curl's command-line arguments. Do not enable shell tracing or verbose HTTP logging that could expose it.
+
+#### Install the systemd service and timer
+
+```bash
+sudo install -o root -g root -m 644 \
+    files/duckdns.service /etc/systemd/system/duckdns.service
+sudo install -o root -g root -m 644 \
+    files/duckdns.timer /etc/systemd/system/duckdns.timer
+sudo systemctl daemon-reload
+sudo systemctl start duckdns.service
+sudo systemctl status duckdns.service --no-pager
+```
+
+The service runs as `duckdns`, updates the address and exits. `status=0/SUCCESS` and `Duck DNS update accepted.` indicate success; `inactive (dead)` afterwards is expected. Its unit-file state is `static` because the timer activates it rather than enabling the service directly.
+
+Enable the timer now and for subsequent boots:
+
+```bash
+sudo systemctl enable --now duckdns.timer
+systemctl list-timers --all duckdns.timer
+sudo journalctl -u duckdns.service -n 10 --no-pager
+```
+
+The timer first becomes due one minute after boot, or immediately if that time has already elapsed when first started. Subsequent activations are five minutes apart, with up to ten seconds of scheduling coalescing. If an update fails, the next timer activation tries again; inspect the journal for failures. Network readiness at boot does not guarantee internet access.
+
+#### Configure application DNS
+
+First confirm that the Duck DNS address matches the host's current public IPv4 address:
+
+```bash
+curl -4 --max-time 10 https://api.ipify.org
+echo
+dig +short A sks-pi4b.duckdns.org @1.1.1.1
+```
+
+At 123-reg, replace each application's A record with a CNAME pointing to `sks-pi4b.duckdns.org.` (including the trailing dot). A CNAME cannot coexist with an A or AAAA record at the same name. Change and verify one application at a time. A 600-second CNAME TTL was observed during the initial HT migration; Duck DNS's A record had a 60-second TTL.
+
+Check the chain and then open the application's HTTPS URL using a connection outside the LAN, such as mobile data:
+
+```bash
+dig +noall +answer <HOSTNAME> @1.1.1.1
+```
+
+Expect the application CNAME, followed by the Duck DNS A record with the current public IP. DNS changes do not require restarting the JVM application or reloading nginx.
+
+An IP change can cause downtime until the next successful update and expiry of cached old address records. The five-minute schedule is not a strict five-minute recovery guarantee.
+
+#### Troubleshooting and manual fallback
+
+If applications time out externally but work locally, compare public DNS with the current public IP using the commands above, then inspect:
+
+```bash
+systemctl status duckdns.timer --no-pager
+sudo systemctl status duckdns.service --no-pager
+sudo journalctl -u duckdns.service -n 30 --no-pager
+```
+
+To request an immediate update:
+
+```bash
+sudo systemctl start duckdns.service
+```
+
+For a Duck DNS outage, replace each affected application's CNAME at 123-reg with an A record containing the current public IPv4 address. Cached records may delay recovery. This bypasses Duck DNS but requires manual updates after further IP changes. Restore the CNAMEs when ready to resume dynamic DNS.
 
 ## nginx reverse proxy
 
@@ -455,6 +590,13 @@ Active: active (running)
 When rebooting a shared Pi, check the other application services and public URLs too.
 
 Verify the public HTTPS URL again. If several applications share the host, verify them all after reboot.
+
+If using Duck DNS, also check its timer and the current boot's update log:
+
+```bash
+systemctl list-timers --all duckdns.timer
+sudo journalctl -b -u duckdns.service --no-pager
+```
 
 ## Optional: PostgreSQL access from the LAN
 
